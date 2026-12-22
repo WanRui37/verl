@@ -275,7 +275,16 @@ class Worker(WorkerHelper):
             # environment variable for each actor, unless
             # RAY_EXPERIMENTAL_NOSET_*_VISIBLE_DEVICES is set,
             # so we need to set local rank when the flag is set.
-            local_rank = ray.get_runtime_context().get_accelerator_ids()[get_resource_name()][0]
+            local_rank = ray.get_runtime_context().get_accelerator_ids().get(get_resource_name(), [])
+            if local_rank:
+                local_rank = local_rank[0]
+            else:
+                # Platforms whose Ray resource is custom (e.g. MLU) are not reported by
+                # get_accelerator_ids(); derive the local rank from the worker rank so that
+                # every worker binds a distinct device.
+                local_rank = str(
+                    int(os.environ.get("RANK", "0")) % max(int(os.environ.get("RAY_LOCAL_WORLD_SIZE", "1") or 1), 1)
+                )
             os.environ["LOCAL_RANK"] = local_rank
             get_torch_device().set_device(int(local_rank))
 
