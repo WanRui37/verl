@@ -88,6 +88,24 @@ from verl.workers.rollout.vllm.utils.vllm_utils import (
 
 _VLLM_VERSION = version.parse(vllm.__version__)
 
+
+def _worker_accelerator_ids() -> list[str]:
+    """Accelerator ids of the current worker, executed inside the worker process.
+
+    Ray only reports ids for its built-in accelerators; on platforms that use a
+    custom Ray resource (e.g. MLU) ``get_accelerator_ids()`` is empty. In that case fall
+    back to the visible-devices environment variable, picking this worker's entry with
+    the ``LOCAL_RANK`` that the worker sets at initialization.
+    """
+    ids = ray.get_runtime_context().get_accelerator_ids().get(get_resource_name(), [])
+    if ids:
+        return ids
+    env_ids = [x for x in os.environ.get(get_visible_devices_keyword(), "").split(",") if x]
+    if not env_ids:
+        return []
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    return [env_ids[local_rank % len(env_ids)]]
+
 # vLLM args that verl sets from its own config, and the config that controls each one.
 # rollout.engine_kwargs.vllm passes everything else through but may not set these.
 _VERL_MANAGED_VLLM_ARGS = {
@@ -1779,7 +1797,7 @@ class vLLMReplica(RolloutReplica):
                 worker.__ray_call__.remote(
                     lambda self: (
                         ray.get_runtime_context().get_node_id(),
-                        ray.get_runtime_context().get_accelerator_ids().get(get_resource_name(), []),
+                        _worker_accelerator_ids(),
                     )
                 )
                 for worker in self.workers

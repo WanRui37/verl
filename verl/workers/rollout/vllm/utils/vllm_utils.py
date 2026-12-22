@@ -371,7 +371,22 @@ class vLLMColocateWorkerExtension:
             return
 
         self._restore_rocm_moe_expert_maps()
-        from vllm.model_executor.model_loader.reload import finish_reload, start_reload
+        try:
+            from vllm.model_executor.model_loader.reload import finish_reload, start_reload
+        except ImportError:
+            # vLLM 0.18.x (incl. vllm-mlu 0.14) exposes the layerwise reload API
+            # under initialize_layerwise_reload / finalize_layerwise_reload.
+            from vllm.model_executor.model_loader.reload import (
+                finalize_layerwise_reload,
+                initialize_layerwise_reload,
+            )
+
+            for model in self._iter_all_models():
+                initialize_layerwise_reload(model)
+            yield
+            for model, model_config in self._iter_all_models_with_config():
+                finalize_layerwise_reload(model, model_config)
+            return
 
         for model in self._iter_all_models():
             start_reload(model)
