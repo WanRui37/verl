@@ -1783,6 +1783,13 @@ class vLLMReplica(RolloutReplica):
         return {
             **{var: "1" for var in get_platform().ray_noset_envvars()},
             **get_platform().rollout_env_vars(),
+            # FlagOS/XPU: avoid calling set_expandable_segments(True) inside
+            # the control-plane server actor. It calls
+            # torch.cuda.memory._set_allocator_settings(), creating a CUDA
+            # context on the actor's first visible GPU before vLLM workers are
+            # spawned. The actor already gets its replica device subset via
+            # runtime_env in launch_servers(); skip allocator setup here.
+            "VERL_SKIP_SETEX": "1",
         }
 
     async def launch_servers(self):
@@ -1848,12 +1855,17 @@ class vLLMReplica(RolloutReplica):
                 name = f"{prefix}server_teacher_{self.replica_rank}_{node_rank}{self.name_suffix}"
             else:
                 name = f"{prefix}server_{self.replica_rank}_{node_rank}{self.name_suffix}"
+            # Set the replica device subset in the server actor runtime_env so
+            # it is present before any actor-side import; workers spawned later
+            # inherit the same subset.
+            node_env_vars = dict(env_vars)
+            node_env_vars["CUDA_VISIBLE_DEVICES"] = node_cuda_visible_devices
             server = self.server_class.options(
                 scheduling_strategy=ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(
                     node_id=node_id,
                     soft=False,
                 ),
-                runtime_env={"env_vars": env_vars},
+                runtime_env={"env_vars": node_env_vars},
                 name=name,
                 max_concurrency=self.config.ray_actor_max_concurrency,
             ).remote(

@@ -632,68 +632,83 @@ def fsdp2_clip_grad_norm_(parameters, max_norm, norm_type=2.0, error_if_nonfinit
 
 
 def layered_summon_lora_params(fsdp_module) -> OrderedDict:
-    """Collect LoRA params one FSDP unit at a time to keep peak GPU memory low.
+    """Collect LoRA adapter params one FSDP unit at a time.
 
-    Iterates every FSDP unit (parent before child via named_modules order) and
-    summons each one individually. Works for any wrap granularity (layer, MLP,
-    expert) — including MoE models where wrap typically lands at
-    ``layers.<i>.mlp`` rather than the transformer-layer level.
-
-    Safe with nested units: ``submodule.state_dict()`` returns gathered tensors
-    for the unit being summoned but only sharded tensors for nested children.
-    Sharded entries collected first get overwritten when the child unit is
-    summoned later, so every LoRA tensor is gathered exactly once.
+    FSDP auto-wrap may wrap either whole transformer layers (LoRA params live
+    under the unit) or the individual PEFT LoRA adapter submodules themselves
+    (``...q_proj.lora_A.default``).  In the latter case the local parameter
+    name is simply ``weight`` and the ``lora_`` marker is only present in the
+    module path, so filter by path as well as by parameter name.
     """
     lora_params = OrderedDict()
     peft_model = getattr(fsdp_module, "_fsdp_wrapped_module", fsdp_module)
+    adapter_names = set(getattr(peft_model, "peft_config", {}) or {})
+
+    def _strip_wrapper(n: str) -> str:
+        return n.replace("_fsdp_wrapped_module.", "")
 
     for name, submodule in fsdp_module.named_modules():
-        if name == "":
-            # Skip root: full summon defeats the purpose.
+        if name == "" or fsdp_version(submodule) == 0:
             continue
-        if fsdp_version(submodule) == 0:
-            continue
-        # Strip every ``_fsdp_wrapped_module.`` segment to match the names
-        # downstream consumers (vllm LoRA loader, peft state_dict) expect.
-        clean_prefix = name.replace("_fsdp_wrapped_module.", "")
+        clean_prefix = _strip_wrapper(name)
         if clean_prefix.endswith(".model") or clean_prefix.endswith(".layers"):
             continue
-
-        # FSDP1 needs the explicit summon context; FSDP2 ``DTensor`` params
-        # all-gather on demand via ``param.full_tensor()``, so no context.
-        is_fsdp1 = fsdp_version(submodule) == 1
-
-        # Exclude nested FSDP children from both the pre-check and the state_dict so
-        # their params are not gathered here and again when their own unit is visited.
-        nested_fsdp_names = {n for n, m in submodule.named_modules() if n != "" and fsdp_version(m) > 0}
-
-        if not any(
-            "lora_" in n
-            for n, _ in submodule.named_parameters()
+        is_lora_unit_path = ".lora_A." in clean_prefix or ".lora_B." in clean_prefix or ".lora_embedding_" in clean_prefix
+        nested_fsdp_names = {
+            n for n, m in submodule.named_modules() if n != "" and fsdp_version(m) > 0
+        }
+        local_params = [
+            (n, p)
+            for n, p in submodule.named_parameters()
             if not any(n.startswith(f"{nn}.") for nn in nested_fsdp_names)
-        ):
+        ]
+        has_lora_local = any("lora_" in n for n, _ in local_params)
+        if not (is_lora_unit_path or has_lora_local):
             continue
-
+        is_fsdp1 = fsdp_version(submodule) == 1
         if is_fsdp1:
             submodule._is_root = True
         summon_ctx = FSDP.summon_full_params(submodule, writeback=False) if is_fsdp1 else nullcontext()
-
-        with summon_ctx:
-            sub_state_dict = {
-                n: p
-                for n, p in submodule.named_parameters()
-                if not any(n.startswith(f"{nn}.") for nn in nested_fsdp_names)
-            }
-            sub_lora_params = get_peft_model_state_dict(peft_model, state_dict=sub_state_dict)
-            if not sub_lora_params:
-                continue
-            sub_lora_params = {
-                f"{clean_prefix}.{key}": (
-                    param.full_tensor().detach().cpu() if hasattr(param, "full_tensor") else param.detach().cpu()
-                )
-                for key, param in sub_lora_params.items()
-            }
-            lora_params.update(sub_lora_params)
+        try:
+            with summon_ctx:
+                if is_lora_unit_path:
+                    for pname, param in local_params:
+                        rel = _strip_wrapper(pname)
+                        _is_flat = rel == "_flat_param" or rel.startswith("_flat_param")
+                        if _is_flat:
+                            # FSDP1 use_orig_params=False flattens the leaf LoRA
+                            # adapter Linear (lora_A/lora_B); its flat param is
+                            # exactly the adapter weight tensor (stored 1-D).
+                            rel = "weight"
+                        full = f"{clean_prefix}.{rel}"
+                        for adapter_name in adapter_names or {"default"}:
+                            full = full.replace(f".{adapter_name}.", ".").replace(f".{adapter_name}.", ".")
+                            suffix = f".{adapter_name}"
+                            if full.endswith(suffix):
+                                full = full[: -len(suffix)]
+                        val = (
+                            param.full_tensor().detach().cpu()
+                            if hasattr(param, "full_tensor")
+                            else param.detach().cpu()
+                        )
+                        if _is_flat and val.dim() == 1:
+                            _inner = getattr(submodule, "_fsdp_wrapped_module", None)
+                            _out = getattr(_inner, "out_features", None)
+                            _in = getattr(_inner, "in_features", None)
+                            if _out is not None and _in is not None and int(_out) * int(_in) == val.numel():
+                                val = val.view(int(_out), int(_in))
+                        lora_params[full] = val
+                else:
+                    sub_state_dict = dict(local_params)
+                    sub_lora_params = get_peft_model_state_dict(peft_model, state_dict=sub_state_dict)
+                    for key, param in sub_lora_params.items():
+                        val = (
+                            param.full_tensor().detach().cpu()
+                            if hasattr(param, "full_tensor")
+                            else param.detach().cpu()
+                        )
+                        lora_params[f"{clean_prefix}.{key}"] = val
+        finally:
             if is_fsdp1:
                 submodule._is_root = False
         get_torch_device().empty_cache()
