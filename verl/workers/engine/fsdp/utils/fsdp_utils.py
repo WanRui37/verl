@@ -226,6 +226,20 @@ def load_fsdp_model_to_gpu(model: FSDP):
 @torch.no_grad()
 def load_fsdp2_model_to_gpu(model):
     device = get_device_id()
+    # Calling model.to(device) on a module that is already on the target device
+    # still runs Module._apply() and, with FSDP2 + PEFT/DTensor under this torch
+    # build, can fail with "Couldn't swap Embedding.weight" (Tensor weakrefs).
+    # Skip the no-op move when all parameters already live on the target GPU.
+    try:
+        target = torch.device(f"{get_device_name()}:{device}")
+        params = list(model.parameters())
+        if params and all(
+            (p.device.type == target.type and (p.device.index is None or p.device.index == target.index))
+            for p in params
+        ):
+            return
+    except Exception:
+        pass
     model.to(device, non_blocking=True)
 
 
@@ -699,15 +713,37 @@ def layered_summon_lora_params(fsdp_module) -> OrderedDict:
                                 val = val.view(int(_out), int(_in))
                         lora_params[full] = val
                 else:
-                    sub_state_dict = dict(local_params)
-                    sub_lora_params = get_peft_model_state_dict(peft_model, state_dict=sub_state_dict)
-                    for key, param in sub_lora_params.items():
+                    # FSDP2 wraps whole transformer layers while PEFT keeps LoRA
+                    # parameter names relative to the layer. Collect directly so
+                    # DTensor full_tensor() gathering works for layered_summon.
+                    direct = False
+                    for pname, param in local_params:
+                        if "lora_" not in pname:
+                            continue
+                        rel = _strip_wrapper(pname)
+                        full = f"{clean_prefix}.{rel}"
+                        for adapter_name in adapter_names or {"default"}:
+                            full = full.replace(f".{adapter_name}.", ".")
+                            suffix = f".{adapter_name}"
+                            if full.endswith(suffix):
+                                full = full[: -len(suffix)]
                         val = (
                             param.full_tensor().detach().cpu()
                             if hasattr(param, "full_tensor")
                             else param.detach().cpu()
                         )
-                        lora_params[f"{clean_prefix}.{key}"] = val
+                        lora_params[full] = val
+                        direct = True
+                    if not direct:
+                        sub_state_dict = dict(local_params)
+                        sub_lora_params = get_peft_model_state_dict(peft_model, state_dict=sub_state_dict)
+                        for key, param in sub_lora_params.items():
+                            val = (
+                                param.full_tensor().detach().cpu()
+                                if hasattr(param, "full_tensor")
+                                else param.detach().cpu()
+                            )
+                            lora_params[f"{clean_prefix}.{key}"] = val
         finally:
             if is_fsdp1:
                 submodule._is_root = False
